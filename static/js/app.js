@@ -1254,6 +1254,37 @@ const Transactions = {
   _PAGE: 20,
   _target: parseInt(sessionStorage.getItem('txShown')) || 20,
 
+  // Which splits are expanded, kept across reloads the same way the "More"
+  // count is: a refetch after an edit must not collapse the row you were
+  // just working inside.
+  _open: new Set(JSON.parse(sessionStorage.getItem('txOpenSplits') || '[]')),
+  _legs: {},     // split_id -> legs, cached so collapsing and reopening is free
+  _data: null,   // last payload, so a toggle can repaint without refetching
+
+  _persistOpen() {
+    sessionStorage.setItem('txOpenSplits', JSON.stringify([...this._open]));
+  },
+
+  async _fetchLegs(splitId) {
+    if (!this._legs[splitId]) {
+      this._legs[splitId] = (await api('GET', `/api/splits/${splitId}`)).legs;
+    }
+    return this._legs[splitId];
+  },
+
+  async toggleSplit(splitId) {
+    if (this._open.has(splitId)) {
+      this._open.delete(splitId);
+    } else {
+      try {
+        await this._fetchLegs(splitId);
+      } catch (e) { showError(e.message); return; }
+      this._open.add(splitId);
+    }
+    this._persistOpen();
+    if (this._data) this.render(this._data);
+  },
+
   async load() {
     const noAcct = $('txNoAccount');
     const card = $('txCard');
@@ -1274,6 +1305,13 @@ const Transactions = {
     });
     try {
       const data = await api('GET', `/api/transactions?${params}`);
+      // Splits whose rows are on this page and were left open: fetch their
+      // lines before painting, so a reload opens straight back up instead of
+      // flashing collapsed and then jumping.
+      const reopen = (data.transactions || [])
+        .filter(t => t.split_id && this._open.has(t.split_id))
+        .map(t => this._fetchLegs(t.split_id).catch(() => null));
+      if (reopen.length) await Promise.all(reopen);
       this.render(data);
     } catch (e) { showError(e.message); }
   },
@@ -1281,18 +1319,34 @@ const Transactions = {
   render(data) {
     const body = $('txBody');
     const rows = data.transactions || [];
+    this._data = data;
 
     if (!rows.length) {
       body.innerHTML = `<tr><td colspan="8" class="text-center text-muted py-4">
         <i class="bi bi-receipt fs-2 d-block mb-2 opacity-25"></i>No transactions found.</td></tr>`;
     } else {
       const html = rows.map((t, i) => {
-        const posted = t.posted
+        // A split is one purchase shown as one line: the amount that left the
+        // account, with its own lines hidden underneath until asked for.
+        const split = !!t.split_id;
+        const open  = split && this._open.has(t.split_id);
+        const posted = t.part_posted
+          ? `<i class="bi bi-circle-half status-pending" title="Some lines posted" aria-label="Partly posted" role="img"></i>`
+          : t.posted
           ? `<i class="bi bi-check-circle-fill status-posted" title="Posted" aria-label="Posted" role="img"></i>`
           : `<i class="bi bi-circle status-pending" title="Pending" aria-label="Pending" role="img"></i>`;
+        // Post, edit and delete all act on the whole purchase, because the row
+        // they sit on stands for the whole purchase.
         const postBtn = t.posted
-          ? `<button class="action-btn action-btn-post" onclick="Transactions.unpost(${t.id})" title="Unpost"><i class="bi bi-x-circle"></i></button>`
-          : `<button class="action-btn action-btn-post" onclick="Transactions.post(${t.id})" title="Post"><i class="bi bi-check-circle"></i></button>`;
+          ? `<button class="action-btn action-btn-post" onclick="${split ? `Split.setPosted(${t.split_id}, false)` : `Transactions.unpost(${t.id})`}" title="Unpost"><i class="bi bi-x-circle"></i></button>`
+          : `<button class="action-btn action-btn-post" onclick="${split ? `Split.setPosted(${t.split_id}, true)` : `Transactions.post(${t.id})`}" title="Post"><i class="bi bi-check-circle"></i></button>`;
+        // The disclosure control belongs with the row it opens, next to the
+        // day it happened — not as another icon in the Actions column.
+        const toggle = split
+          ? `<button class="tx-split-toggle" onclick="Transactions.toggleSplit(${t.split_id})"
+                     aria-expanded="${open}" title="${open ? 'Hide lines' : `Show ${t.legs} lines`}">
+               <i class="bi bi-chevron-${open ? 'down' : 'right'}"></i></button>`
+          : '';
         // Reordering is only meaningful against another row of the same day,
         // so the spinner appears only where there is one to trade places with.
         const canUp   = i > 0 && rows[i - 1].tx_date === t.tx_date;
@@ -1303,23 +1357,46 @@ const Transactions = {
                <button onclick="Transactions.move(${t.id}, 'down')" title="Move down"${canDown ? '' : ' disabled'}><i class="bi bi-chevron-down"></i></button>
              </span>`
           : '';
-        return `
-        <tr class="${t.posted ? '' : 'table-row-pending'}">
-          <td class="text-muted font-monospace tx-date-cell" style="font-size:.82rem">${t.tx_date}${spinner}</td>
+        // A split's own bucket and note belong to its leading line, not to the
+        // purchase, so the leg count and the vendor stand in for them.
+        const bucketCell = split
+          ? `<span class="badge bg-light text-secondary border" style="font-size:.75rem">${t.legs} buckets</span>`
+          : `<span class="badge bg-light text-secondary border" style="font-size:.75rem">${esc(t.bucket)}</span>${t.linked_tx_id ? ' <span class="badge bg-secondary" style="font-size:.7rem">Transfer</span>' : ''}`;
+        const mismatch = t.total_mismatch !== undefined
+          ? ` <i class="bi bi-exclamation-triangle-fill text-warning" title="The lines add up to ${fmt(t.amount)}, but the bill was ${fmt(t.total_mismatch)}"></i>`
+          : '';
+
+        const legRows = (open ? (this._legs[t.split_id] || []) : []).map(l => `
+        <tr class="tx-leg${l.posted ? '' : ' table-row-pending'}">
+          <td class="tx-leg-gutter"></td>
           <td style="white-space:nowrap">
-            <span class="badge bg-light text-secondary border" style="font-size:.75rem">${esc(t.bucket)}</span>${t.linked_tx_id ? ' <span class="badge bg-secondary" style="font-size:.7rem">Transfer</span>' : ''}
+            <span class="badge bg-light text-secondary border" style="font-size:.72rem">${esc(l.bucket)}</span>
           </td>
-          <td class="text-muted small text-truncate" style="max-width:240px" title="${esc(t.note)}">${esc(t.note)}</td>
-          <td class="d-none d-md-table-cell">${this._tagCell(t)}</td>
+          <td class="text-muted small text-truncate" style="max-width:240px" title="${esc(l.note)}">${esc(l.note)}</td>
+          <td class="d-none d-md-table-cell">${l.tag ? `<span class="badge rounded-pill bg-light text-secondary border" style="font-size:.7rem">${esc(l.tag)}</span>` : ''}</td>
+          <td class="text-end font-monospace ${amtClass(l.amount)}">${fmt(l.amount, true)}</td>
+          <td></td>
+          <td class="text-center">${l.posted
+            ? '<i class="bi bi-check-circle-fill status-posted" title="Posted"></i>'
+            : '<i class="bi bi-circle status-pending" title="Pending"></i>'}</td>
+          <td></td>
+        </tr>`).join('');
+
+        return `
+        <tr class="${t.posted ? '' : 'table-row-pending'}${open ? ' tx-split-open' : ''}">
+          <td class="text-muted font-monospace tx-date-cell" style="font-size:.82rem">${toggle}${t.tx_date}${spinner}</td>
+          <td style="white-space:nowrap">${bucketCell}</td>
+          <td class="text-muted small text-truncate" style="max-width:240px" title="${esc(t.note)}">${esc(t.note)}${mismatch}</td>
+          <td class="d-none d-md-table-cell">${split ? '' : this._tagCell(t)}</td>
           <td class="text-end font-monospace ${amtClass(t.amount)}">${fmt(t.amount, true)}</td>
           <td class="text-end font-monospace ${balClass(t.balance)}">${fmt(t.balance)}</td>
           <td class="text-center">${posted}</td>
           <td class="text-center" style="white-space:nowrap">
             ${postBtn}
-            <button class="action-btn action-btn-edit mx-1" onclick="Transactions.openEdit(${t.id})" title="Edit"><i class="bi bi-pencil"></i></button>
-            <button class="action-btn action-btn-delete" onclick="Transactions.delete(${t.id}, ${t.linked_tx_id ?? 'null'})" title="Delete"><i class="bi bi-trash"></i></button>
+            <button class="action-btn action-btn-edit mx-1" onclick="${split ? `Split.openEdit(${t.split_id})` : `Transactions.openEdit(${t.id})`}" title="${split ? 'Edit split' : 'Edit'}"><i class="bi bi-pencil"></i></button>
+            <button class="action-btn action-btn-delete" onclick="${split ? `Split.deleteAll(${t.split_id}, ${t.legs})` : `Transactions.delete(${t.id}, ${t.linked_tx_id ?? 'null'})`}" title="Delete"><i class="bi bi-trash"></i></button>
           </td>
-        </tr>`;
+        </tr>${legRows}`;
       }).join('');
       body.innerHTML = html;
     }
@@ -1402,6 +1479,7 @@ const Transactions = {
     this._editAmount = 0;
     this._applyAmountConstraint(bucketId ? parseInt(bucketId) : null);
     this._showBucketBalance();
+    $('btnSplitTx').classList.add('d-none');
     this.modal.show();
   },
 
@@ -1427,6 +1505,11 @@ const Transactions = {
         this._editAmount = t.amount;
         this._applyAmountConstraint(t.bucket_id, !!t.linked_tx_id);
         this._showBucketBalance();
+        // A transfer is one half of a pair, so splitting it would leave the two
+        // sides disagreeing; a split already has its own dialog.
+        const canSplit = !t.linked_tx_id && !t.split_id;
+        $('btnSplitTx').classList.toggle('d-none', !canSplit);
+        if (canSplit) $('btnSplitTx').onclick = () => Split.openFor(t);
         this.modal.show();
       });
   },
@@ -1690,15 +1773,15 @@ const BucketDetail = {
       return `
       <tr class="${t.posted ? '' : 'table-row-pending'}">
         <td class="text-muted font-monospace" style="font-size:.82rem">${t.tx_date}</td>
-        <td class="text-muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.note)}${t.linked_tx_id ? ' <span class="badge bg-secondary" style="font-size:.7rem">Transfer</span>' : ''}</td>
+        <td class="text-muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.note)}${t.linked_tx_id ? ' <span class="badge bg-secondary" style="font-size:.7rem">Transfer</span>' : ''}${t.split_id ? ' <span class="badge bg-light text-secondary border" style="font-size:.7rem" title="One line of a split purchase"><i class="bi bi-diagram-2"></i></span>' : ''}</td>
         <td class="d-none d-md-table-cell">${this._tagCell(t)}</td>
         <td class="text-end font-monospace ${amtClass(t.amount)}">${fmt(t.amount, true)}</td>
         <td class="text-end font-monospace ${balClass(t.running)}">${fmt(t.running)}</td>
         <td class="text-center">${posted}</td>
         <td class="text-center" style="white-space:nowrap">
           ${postBtn}
-          <button class="action-btn action-btn-edit mx-1" onclick="Transactions.openEdit(${t.id})" title="Edit"><i class="bi bi-pencil"></i></button>
-          <button class="action-btn action-btn-delete" onclick="BucketDetail.delete(${t.id}, ${t.linked_tx_id ?? 'null'})" title="Delete"><i class="bi bi-trash"></i></button>
+          <button class="action-btn action-btn-edit mx-1" onclick="${t.split_id ? `Split.openEdit(${t.split_id})` : `Transactions.openEdit(${t.id})`}" title="${t.split_id ? 'Edit split' : 'Edit'}"><i class="bi bi-pencil"></i></button>
+          <button class="action-btn action-btn-delete" onclick="${t.split_id ? `Split.deleteAll(${t.split_id}, 0)` : `BucketDetail.delete(${t.id}, ${t.linked_tx_id ?? 'null'})`}" title="Delete"><i class="bi bi-trash"></i></button>
         </td>
       </tr>`;
     }).join(''));
@@ -3414,5 +3497,228 @@ const Receipt = {
   },
 };
 
+// ============================================================
+// SPLIT — one purchase, several buckets.
+//
+// The ledger shows the single amount that left the account; this dialog is
+// where the lines behind it are cut and re-cut. The lines *are* the money:
+// each one is an ordinary transaction in its own bucket, and every balance,
+// budget and refill goes on reading those, never the total. The total is kept
+// only so the ledger line can be checked against the bill — if the lines stop
+// adding up to it the save is refused, rather than quietly showing a figure
+// the bank never saw.
+// ============================================================
+const Split = {
+  modal: null,
+  lines: [],
+  splitId: null,
+  txId: null,
+
+  init() {
+    this.modal = new bootstrap.Modal($('splitModal'));
+    $('btnSplitAddLine').addEventListener('click', () => this.addLine());
+    $('btnSaveSplit').addEventListener('click', () => this.save());
+    $('btnUnsplit').addEventListener('click', () => this.unsplit());
+    $('splitTotal').addEventListener('input', () => this.refresh());
+  },
+
+  _bucketOptions() {
+    const settlement = State.buckets.find(b => b.is_settlement);
+    const regular = State.buckets.filter(b => !b.is_settlement);
+    return '<option value="">— Select —</option>'
+      + (settlement ? `<option value="${settlement.id}">Settlement</option>` : '')
+      + Buckets.bucketOptions(regular);
+  },
+
+  // Opened on a plain transaction that is already in the ledger. It becomes
+  // the first line, so the split starts out already adding up and only needs
+  // cutting — and its total is fixed, because that amount has already cleared.
+  openFor(tx) {
+    this.splitId = null;
+    this.txId = tx.id;
+    $('splitModalTitle').textContent = 'Split transaction';
+    $('splitVendor').value = tx.note || '';
+    $('splitTotal').value = tx.amount;
+    $('splitTotal').disabled = true;
+    $('btnUnsplit').classList.add('d-none');
+    $('splitError').classList.add('d-none');
+    this.lines = [
+      { tx_id: null, bucket_id: tx.bucket_id, amount: tx.amount, note: tx.note || '' },
+      { tx_id: null, bucket_id: null, amount: 0, note: '' },
+    ];
+    this.render();
+    // Two Bootstrap modals must not overlap, so wait for the edit dialog to
+    // finish closing before this one opens.
+    const el = $('txModal');
+    const show = () => { el.removeEventListener('hidden.bs.modal', show); this.modal.show(); };
+    el.addEventListener('hidden.bs.modal', show);
+    Transactions.modal.hide();
+  },
+
+  async openEdit(splitId) {
+    try {
+      const s = await api('GET', `/api/splits/${splitId}`);
+      this.splitId = splitId;
+      this.txId = null;
+      $('splitModalTitle').textContent = 'Edit split';
+      $('splitVendor').value = s.vendor;
+      $('splitTotal').value = s.total;
+      $('splitTotal').disabled = false;
+      $('btnUnsplit').classList.remove('d-none');
+      $('splitError').classList.add('d-none');
+      this.lines = s.legs.map(l => ({
+        tx_id: l.id, bucket_id: l.bucket_id, amount: l.amount, note: l.note,
+      }));
+      this.render();
+      this.modal.show();
+    } catch (e) { showError(e.message); }
+  },
+
+  addLine() {
+    this._read();
+    this.lines.push({ tx_id: null, bucket_id: null, amount: 0, note: '' });
+    this.render();
+  },
+
+  removeLine(i) {
+    this._read();
+    this.lines.splice(i, 1);
+    this.render();
+  },
+
+  // Pull what is currently typed back into this.lines, so a re-render never
+  // throws away a half-finished row.
+  _read() {
+    $('splitLines').querySelectorAll('tr').forEach((tr, i) => {
+      const l = this.lines[i];
+      if (!l) return;
+      l.bucket_id = parseInt(tr.querySelector('.split-bucket').value) || null;
+      l.note      = tr.querySelector('.split-note').value;
+      l.amount    = parseFloat(tr.querySelector('.split-amount').value) || 0;
+    });
+  },
+
+  render() {
+    $('splitLines').innerHTML = this.lines.map((l, i) => `
+      <tr>
+        <td><select class="form-select form-select-sm split-bucket">${this._bucketOptions()}</select></td>
+        <td><input type="text" class="form-control form-control-sm split-note"
+                   value="${esc(l.note || '')}" placeholder="What it was"/></td>
+        <td><input type="number" class="form-control form-control-sm text-end split-amount"
+                   step="0.01" value="${l.amount || ''}"/></td>
+        <td class="text-center">
+          <button type="button" class="action-btn action-btn-delete" onclick="Split.removeLine(${i})"
+                  title="Remove line"${this.lines.length <= 2 ? ' disabled' : ''}>
+            <i class="bi bi-x-lg"></i></button>
+        </td>
+      </tr>`).join('');
+    // A select only takes its value once it is in the document.
+    $('splitLines').querySelectorAll('tr').forEach((tr, i) => {
+      if (this.lines[i].bucket_id) tr.querySelector('.split-bucket').value = this.lines[i].bucket_id;
+      tr.querySelectorAll('input, select').forEach(el =>
+        el.addEventListener('input', () => { this._read(); this.refresh(); }));
+    });
+    this.refresh();
+  },
+
+  refresh() {
+    const total = parseFloat($('splitTotal').value) || 0;
+    const allocated = Math.round(this.lines.reduce((s, l) => s + (l.amount || 0), 0) * 100) / 100;
+    const left = Math.round((total - allocated) * 100) / 100;
+    $('splitAllocated').textContent = fmt(allocated);
+    $('splitRemainder').textContent = fmt(left);
+    $('splitRemainder').className = 'fw-bold font-monospace '
+      + (left === 0 ? 'text-success' : 'text-danger');
+    $('splitLineCount').textContent = left === 0
+      ? `${this.lines.length} lines`
+      : `${this.lines.length} lines — the lines have to add up to the total before this can be saved`;
+    $('btnSaveSplit').disabled = left !== 0;
+  },
+
+  // These rows show on both the ledger and a bucket's own page, so refresh
+  // whichever one the action was taken from.
+  async _refresh() {
+    Buckets.load();
+    if (State.currentSection === 'bucket-detail' && State.currentBucketId) {
+      await BucketDetail.load(State.currentBucketId);
+    } else {
+      await Transactions.load();
+    }
+  },
+
+  async save() {
+    this._read();
+    const err = $('splitError');
+    err.classList.add('d-none');
+    const payload = {
+      vendor: $('splitVendor').value.trim(),
+      lines: this.lines.map(l => ({
+        tx_id: l.tx_id, bucket_id: l.bucket_id,
+        amount: l.amount, note: (l.note || '').trim(),
+      })),
+    };
+    try {
+      if (this.splitId) {
+        payload.total = parseFloat($('splitTotal').value) || 0;
+        await api('PUT', `/api/splits/${this.splitId}`, payload);
+        delete Transactions._legs[this.splitId];
+      } else {
+        const res = await api('POST', `/api/transactions/${this.txId}/split`, payload);
+        // Open the new split straight away: the point of splitting is to see
+        // the lines, so landing back on a collapsed row would hide the result.
+        Transactions._open.add(res.split_id);
+        Transactions._persistOpen();
+      }
+      this.modal.hide();
+      toast('Split saved.');
+      this._refresh();
+    } catch (e) {
+      err.textContent = e.message;
+      err.classList.remove('d-none');
+    }
+  },
+
+  async unsplit() {
+    const ok = await confirm('Collapse this back into one transaction? '
+      + 'The other lines move to the trash and the whole amount goes back to the first line\'s bucket.');
+    if (!ok) return;
+    try {
+      await api('POST', `/api/splits/${this.splitId}/unsplit`);
+      Transactions._open.delete(this.splitId);
+      Transactions._persistOpen();
+      delete Transactions._legs[this.splitId];
+      this.modal.hide();
+      toast('Back to one transaction.');
+      this._refresh();
+    } catch (e) { showError(e.message); }
+  },
+
+  // legs is 0 when the row came from a bucket's own page, which sees only its
+  // own line and cannot know how many others there are.
+  async deleteAll(splitId, legs) {
+    const ok = await confirm(legs
+      ? `Delete this purchase and all ${legs} of its lines?`
+      : 'Delete the whole purchase this line belongs to, including its lines in '
+        + 'other buckets?');
+    if (!ok) return;
+    try {
+      await api('DELETE', `/api/splits/${splitId}`);
+      Transactions._open.delete(splitId);
+      Transactions._persistOpen();
+      delete Transactions._legs[splitId];
+      toast('Moved to trash.');
+      this._refresh();
+    } catch (e) { showError(e.message); }
+  },
+
+  async setPosted(splitId, posted) {
+    try {
+      await api('POST', `/api/splits/${splitId}/post`, { posted });
+      delete Transactions._legs[splitId];
+      this._refresh();
+    } catch (e) { showError(e.message); }
+  },
+};
+
 // Boot
-document.addEventListener('DOMContentLoaded', () => { App.init(); IdleTimer.init(); Receipt.init(); });
+document.addEventListener('DOMContentLoaded', () => { App.init(); IdleTimer.init(); Split.init(); Receipt.init(); });

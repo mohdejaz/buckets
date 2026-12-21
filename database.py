@@ -135,6 +135,23 @@ def init_db(seed=True):
         CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_user_name
             ON tags(user_id, name COLLATE NOCASE);
 
+        -- A purchase that was paid as one amount but belongs in several
+        -- buckets: a Costco bill, a shared Amazon order. The ledger shows one
+        -- line per split (vendor + total, matching the bank), and the real
+        -- transactions underneath it carry the money as usual.
+        --
+        -- `total` is what actually left the account, stored rather than summed
+        -- so the ledger line can never drift from the bill: every write checks
+        -- the legs still add up to it. No balance, budget or refill reads this
+        -- table -- it is a label over rows that already exist.
+        CREATE TABLE IF NOT EXISTS tx_splits (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            vendor  TEXT NOT NULL DEFAULT '',
+            total   REAL NOT NULL DEFAULT 0,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        );
+
         CREATE TABLE IF NOT EXISTS transactions (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
             tx_date   TEXT NOT NULL,
@@ -362,6 +379,47 @@ def init_db(seed=True):
             "CREATE INDEX IF NOT EXISTS idx_transactions_tag"
             " ON transactions(tag_id)"
         )
+        conn.commit()
+
+    # ── Schema migration: add split_id to transactions ───────────────────
+    # Points a transaction at the purchase it is one leg of. NULL -- which is
+    # the normal case -- means an ordinary standalone transaction, and the
+    # ledger renders it exactly as before.
+    #
+    # ON DELETE SET NULL so dropping a split leaves its legs behind as
+    # ordinary transactions rather than taking the money with it.
+    if 'split_id' not in tx_cols:
+        cur.execute(
+            "ALTER TABLE transactions ADD COLUMN split_id INTEGER"
+            " REFERENCES tx_splits(id) ON DELETE SET NULL"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transactions_split"
+            " ON transactions(split_id)"
+        )
+        # Rows from a scanned receipt are already a split in everything but
+        # name, so carry them over: one tx_splits row per receipt_id, the
+        # vendor taken from the "Costco — eggs, milk" note prefix the scanner
+        # writes, and the total summed from the legs it produced.
+        for r in cur.execute(
+            """SELECT t.receipt_id AS rid,
+                      MIN(a.user_id) AS user_id,
+                      SUM(t.amount)  AS total,
+                      MIN(t.note)    AS note
+                 FROM transactions t
+                 JOIN buckets b  ON b.id = t.bucket_id
+                 JOIN accounts a ON a.id = b.acct_id
+                WHERE t.receipt_id IS NOT NULL AND t.deleted = 0
+                GROUP BY t.receipt_id""").fetchall():
+            vendor = (r['note'] or '').split('—')[0].strip()[:60]
+            cur.execute(
+                "INSERT INTO tx_splits (user_id, vendor, total) VALUES (?,?,?)",
+                (r['user_id'], vendor, round(r['total'], 2)),
+            )
+            cur.execute(
+                "UPDATE transactions SET split_id=? WHERE receipt_id=?",
+                (cur.lastrowid, r['rid']),
+            )
         conn.commit()
 
     # ── Schema migration: add sort_order to transactions ────────────────

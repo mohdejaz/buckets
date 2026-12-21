@@ -981,8 +981,86 @@
         </form>
       </div>
       <div class="modal-footer">
+        <!-- Splitting is a thing you do to a transaction you are already
+             looking at, so it lives here rather than as another icon in the
+             Actions column. Hidden for a new transaction and for a transfer. -->
+        <button type="button" class="btn btn-outline-primary me-auto d-none" id="btnSplitTx">
+          <i class="bi bi-diagram-2 me-1"></i>Split…
+        </button>
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
         <button type="button" class="btn btn-primary" id="btnSaveTx">
+          <i class="bi bi-check-circle me-1"></i>Save
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Split Modal — one bill, several buckets. The ledger shows the total; this
+     is where the lines behind it are cut and re-cut. -->
+<div class="modal fade" id="splitModal" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">
+          <i class="bi bi-diagram-2 me-2"></i><span id="splitModalTitle">Split transaction</span>
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="splitId"/>
+        <input type="hidden" id="splitTxId"/>
+        <div class="row g-3 mb-3">
+          <div class="col-sm-7">
+            <label class="form-label fw-semibold" for="splitVendor">Vendor</label>
+            <input type="text" class="form-control" id="splitVendor"
+                   maxlength="60" placeholder="Costco"/>
+            <div class="form-text">The single line you'll see in the ledger.</div>
+          </div>
+          <div class="col-sm-5">
+            <label class="form-label fw-semibold" for="splitTotal">Total paid</label>
+            <div class="input-group">
+              <span class="input-group-text">$</span>
+              <input type="number" class="form-control text-end" id="splitTotal" step="0.01"/>
+            </div>
+            <div class="form-text">What the bank shows. Negative for a charge.</div>
+          </div>
+        </div>
+        <div class="table-responsive">
+          <table class="table table-sm align-middle mb-2">
+            <thead class="table-head">
+              <tr>
+                <th>Bucket</th>
+                <th>Note</th>
+                <th class="text-end" style="width:130px">Amount</th>
+                <th style="width:40px"></th>
+              </tr>
+            </thead>
+            <tbody id="splitLines"></tbody>
+          </table>
+        </div>
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="btnSplitAddLine">
+          <i class="bi bi-plus-lg me-1"></i>Add line
+        </button>
+        <div class="d-flex justify-content-end align-items-baseline gap-4 mt-3">
+          <span class="text-muted small me-auto" id="splitLineCount"></span>
+          <div class="text-end">
+            <div class="small text-muted">Allocated</div>
+            <div class="fw-bold font-monospace" id="splitAllocated">$0.00</div>
+          </div>
+          <div class="text-end" style="min-width:110px">
+            <div class="small text-muted">Unallocated</div>
+            <div class="fw-bold font-monospace" id="splitRemainder">$0.00</div>
+          </div>
+        </div>
+        <div id="splitError" class="alert alert-danger d-none py-2 small mt-3 mb-0"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-danger me-auto d-none" id="btnUnsplit">
+          <i class="bi bi-arrows-collapse me-1"></i>Unsplit
+        </button>
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnSaveSplit">
           <i class="bi bi-check-circle me-1"></i>Save
         </button>
       </div>

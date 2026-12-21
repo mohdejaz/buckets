@@ -732,3 +732,44 @@ a { text-decoration: none; }
 .refill-choice .form-check + .form-check { margin-top: .5rem; }
 .refill-choice .form-check-label { cursor: pointer; }
 .refill-choice .form-text { font-size: .78rem; }
+
+/* ============================================================
+   SPLIT ROWS
+   ============================================================ */
+/* The disclosure control sits in the Date cell, beside the reorder spinner,
+   for the same reason: it belongs to the row it opens, and the Actions column
+   was already carrying three buttons. */
+.tx-split-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin-right: .3rem;
+  vertical-align: middle;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: .6rem;
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.tx-split-toggle:hover { background: var(--primary); color: #fff; }
+
+/* An open purchase and its lines read as one block. */
+tr.tx-split-open > td { background: #f8fafc; }
+
+.tx-leg > td {
+  background: #fcfdfe;
+  border-top: 0;
+  padding-top: .3rem;
+  padding-bottom: .3rem;
+}
+/* A left edge running down the lines, so it is obvious where the purchase
+   ends without needing a line under every row. */
+.tx-leg .tx-leg-gutter {
+  border-left: 2px solid var(--primary);
+  padding-left: 0;
+  width: 1px;
+}

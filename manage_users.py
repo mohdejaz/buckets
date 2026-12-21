@@ -40,6 +40,8 @@ _DELETE_STEPS = [
         DELETE FROM transactions WHERE bucket_id IN (
             SELECT b.id FROM buckets b
             JOIN accounts a ON a.id = b.acct_id WHERE a.user_id=:uid)"""),
+    ("split", """
+        DELETE FROM tx_splits WHERE user_id=:uid"""),
     ("upcoming expense", """
         DELETE FROM upcoming_expenses WHERE bucket_id IN (
             SELECT b.id FROM buckets b
