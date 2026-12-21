@@ -335,6 +335,14 @@ def _own_split(conn, split_id, columns="s.id"):
     ).fetchone()
 
 
+def _own_batch(conn, batch_id, columns="rb.id"):
+    """A refill batch the signed-in user owns. Hangs off the user, like a split."""
+    return conn.execute(
+        f"SELECT {columns} FROM refill_batches rb WHERE rb.id=? AND rb.user_id=?",
+        (batch_id, current_user_id()),
+    ).fetchone()
+
+
 def _check_split_lines(conn, lines):
     """Validate submitted split legs → (prepared, acct_id, error).
 
@@ -1175,7 +1183,8 @@ def get_bucket_transactions(bkt_id):
             # the client does it on what it already has.
             rows = conn.execute(
                 """SELECT t.id, t.tx_date, t.amount, t.note, t.posted,
-                          t.linked_tx_id, t.tag_id, t.split_id, tg.name AS tag
+                          t.linked_tx_id, t.tag_id, t.split_id, t.batch_id,
+                          tg.name AS tag
                    FROM transactions t
                    LEFT JOIN tags tg ON tg.id = t.tag_id
                    WHERE t.bucket_id=? AND t.deleted=0
@@ -1193,6 +1202,9 @@ def get_bucket_transactions(bkt_id):
                     # needs to say which purchase it came from — editing it has
                     # to go to the split, where the lines still add up.
                     'split_id':     r['split_id'],
+                    # Likewise for a refill: the bucket shows its own credit,
+                    # and the badge says it was one bucket of a run.
+                    'batch_id':     r['batch_id'],
                     'tx_date':      r['tx_date'],
                     'amount':       _fmt(r['amount']),
                     'note':         r['note'] or '',
@@ -1320,21 +1332,42 @@ def refill_all_buckets():
                 ).fetchone()[0])
                 if s_balance - total < 0:
                     return jsonify({'error': f'Insufficient Settlement balance (${s_balance:.2f}) to refill ${total:.2f}'}), 400
+            # One run of Refill All is one thing the user asked for, so the
+            # ledger shows it as one line. The credits are tied to a batch and
+            # folded under it; below two buckets there is nothing to fold, so
+            # no batch is made and the rows stay exactly as they always were.
+            batch_id = None
+            if len(buckets) > 1:
+                batch_id = conn.execute(
+                    "INSERT INTO refill_batches (user_id, acct_id, tx_date)"
+                    " VALUES (?,?,?)",
+                    (current_user_id(), acct_id, tx_date),
+                ).lastrowid
             count = 0
             for b in buckets:
                 amount = _fmt(b['budget'] * b['refill_factor'])
                 conn.execute(
-                    "INSERT INTO transactions (tx_date, bucket_id, amount, note, posted) VALUES (?,?,?,?,0)",
-                    (tx_date, b['id'], amount, 'Refill'),
+                    "INSERT INTO transactions (tx_date, bucket_id, amount, note,"
+                    " posted, batch_id) VALUES (?,?,?,?,0,?)",
+                    (tx_date, b['id'], amount, 'Refill', batch_id),
                 )
                 count += 1
             if settlement and total > 0:
-                conn.execute(
+                settle_id = conn.execute(
                     "INSERT INTO transactions (tx_date, bucket_id, amount, note, posted) VALUES (?,?,?,?,0)",
                     (tx_date, settlement['id'], -total, 'Refill'),
-                )
+                ).lastrowid
+                # Held on the batch, not folded into it: the debit keeps its own
+                # ledger line, but deleting the batch has to take it along or
+                # Settlement would stay paying for buckets that no longer show
+                # the money.
+                if batch_id:
+                    conn.execute(
+                        "UPDATE refill_batches SET settle_tx_id=? WHERE id=?",
+                        (settle_id, batch_id),
+                    )
             conn.commit()
-        return jsonify({'ok': True, 'count': count})
+        return jsonify({'ok': True, 'count': count, 'batch_id': batch_id})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -1617,8 +1650,11 @@ def get_transactions():
             # split — a bill paid as one amount but filed across several
             # buckets — collapses to the single figure that left the account,
             # the way the bank statement shows it; its legs are fetched
-            # separately when the row is expanded. An unsplit transaction, the
-            # normal case, is a group of one and renders exactly as before.
+            # separately when the row is expanded. A refill batch collapses the
+            # same way: the user asked to refill once, so the per-bucket
+            # credits fold back into the one line they asked for. An ordinary
+            # transaction, the normal case, is a group of one and renders
+            # exactly as before.
             #
             # The grouping has to happen in SQL and not in the browser because
             # the page is cut with LIMIT/OFFSET: collapsing rows after they
@@ -1636,8 +1672,9 @@ def get_transactions():
                 WITH ledger AS (
                     SELECT t.id, t.tx_date, t.bucket_id, t.amount, t.note,
                            t.posted, t.linked_tx_id, t.tag_id, t.sort_order,
-                           t.split_id,
-                           COALESCE('s' || t.split_id, 't' || t.id) AS group_key,
+                           t.split_id, t.batch_id,
+                           COALESCE('s' || t.split_id, 'r' || t.batch_id,
+                                    't' || t.id) AS group_key,
                            SUM(t.amount) OVER (
                              ORDER BY t.tx_date, t.sort_order, t.id
                            ) AS running
@@ -1677,6 +1714,7 @@ def get_transactions():
                            MIN(posted)                           AS all_posted,
                            MAX(posted)                           AS any_posted,
                            MAX(split_id)                         AS split_id,
+                           MAX(batch_id)                         AS batch_id,
                            MAX(sort_order)                       AS sort_order,
                            MAX(CASE WHEN rn=1 THEN running      END) AS running,
                            MAX(CASE WHEN rn=1 THEN id           END) AS anchor_id,
@@ -1734,6 +1772,16 @@ def get_transactions():
                     declared = _fmt(r['split_total'])
                     if declared != amount:
                         tx['total_mismatch'] = declared
+                elif r['batch_id'] and legs > 1:
+                    # What the run moved is the sum of its legs — there is no
+                    # declared total it could disagree with — and the bucket it
+                    # fell in belongs to the leading leg, not to the run, so the
+                    # leg count stands in for it.
+                    tx.update({
+                        'batch_id':    r['batch_id'],
+                        'legs':        legs,
+                        'part_posted': bool(r['any_posted']) and not bool(r['all_posted']),
+                    })
                 transactions.append(tx)
 
         pages = max(1, (total + per_page - 1) // per_page)
@@ -1858,7 +1906,7 @@ def update_transaction(tx_id):
 def delete_transaction(tx_id):
     try:
         with db_conn() as conn:
-            row = _own_tx(conn, tx_id, "t.linked_tx_id, t.split_id")
+            row = _own_tx(conn, tx_id, "t.linked_tx_id, t.split_id, t.batch_id")
             if not row:
                 return jsonify({'error': 'Transaction not found'}), 404
             # Dropping one leg on its own would leave the others adding up to
@@ -1874,6 +1922,21 @@ def delete_transaction(tx_id):
                 conn.execute("UPDATE transactions SET deleted=1 WHERE id IN (?,?)", (tx_id, linked_id))
             else:
                 conn.execute("UPDATE transactions SET deleted=1 WHERE id=?", (tx_id,))
+            # A refill leg, unlike a split line, goes on its own: the run it
+            # belonged to has no total to stop adding up, it just moved less.
+            # Deleting the last one leaves nothing for the batch to label, so
+            # the batch goes with it.
+            if row['batch_id'] and not conn.execute(
+                "SELECT 1 FROM transactions WHERE batch_id=? AND deleted=0 LIMIT 1",
+                (row['batch_id'],),
+            ).fetchone():
+                # Including the rows already in the trash: restoring one must
+                # bring back an ordinary refill, not a leg of a run that no
+                # longer exists for the expander to fetch.
+                conn.execute("UPDATE transactions SET batch_id=NULL WHERE batch_id=?",
+                             (row['batch_id'],))
+                conn.execute("DELETE FROM refill_batches WHERE id=?",
+                             (row['batch_id'],))
             conn.commit()
         return jsonify({'ok': True, 'deleted_linked': bool(linked_id)})
     except Exception as e:
@@ -2167,7 +2230,7 @@ def split_transaction(tx_id):
         with db_conn() as conn:
             tx = _own_tx(conn, tx_id, "t.id, t.amount, t.tx_date, t.posted,"
                                       " t.split_id, t.linked_tx_id, t.bucket_id,"
-                                      " t.sort_order")
+                                      " t.sort_order, t.batch_id")
             if not tx:
                 return jsonify({'error': 'Transaction not found'}), 404
             if tx['split_id']:
@@ -2176,6 +2239,15 @@ def split_transaction(tx_id):
             # splitting one half would leave the two sides disagreeing.
             if tx['linked_tx_id']:
                 return jsonify({'error': 'A transfer cannot be split.'}), 400
+            # A refill credit is already one leg of a run that is shown as one
+            # line. Splitting it would move the money out of the bucket whose
+            # budget set the amount, and take the leg out of the run it is
+            # counted in.
+            if tx['batch_id']:
+                return jsonify({
+                    'error': 'This is one bucket of a refill — refills are not '
+                             'split. Move the money with a transfer instead.'
+                }), 400
 
             prepared, acct_id, err = _check_split_lines(conn, lines)
             if err:
@@ -2441,6 +2513,123 @@ def unsplit_split(split_id):
             conn.execute("DELETE FROM tx_splits WHERE id=?", (split_id,))
             conn.commit()
         return jsonify({'tx_id': keep['id'], 'amount': total, 'dropped': len(drop)})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Refill batches API
+#
+# A batch is the app's own split: the user asked to refill once and the app
+# wrote a credit per bucket, so the ledger folds them back into that one line.
+# It is not re-cut the way a purchase is -- there is nothing to re-cut, the
+# amounts came from each bucket's own budget -- so there is no edit here. What
+# a batch does offer is the two things that act on the run as a whole: posting
+# it and deleting it. A single leg stays an ordinary refill, editable and
+# deletable from its bucket like any other row.
+# ---------------------------------------------------------------------------
+
+@app.route('/api/refill-batches/<int:batch_id>')
+@login_required
+def get_refill_batch(batch_id):
+    """The lines behind one rolled-up refill — what the expander asks for."""
+    try:
+        with db_conn() as conn:
+            rb = _own_batch(conn, batch_id, "rb.id, rb.tx_date, rb.acct_id")
+            if not rb:
+                return jsonify({'error': 'Refill not found'}), 404
+            # Scoped to the account the run was made in, which is the ledger the
+            # rolled-up line was summed in: a leg later edited into another
+            # account has left that ledger, and listing it here would show
+            # lines that do not add up to the row they opened.
+            legs = conn.execute(
+                f"""SELECT t.id, t.tx_date, t.bucket_id, {_QUALIFIED_NAME} AS bucket,
+                           t.amount, t.note, t.posted, t.tag_id, tg.name AS tag
+                      FROM transactions t
+                      JOIN buckets b ON b.id = t.bucket_id
+                      {_QUALIFY_JOIN}
+                      LEFT JOIN tags tg ON tg.id = t.tag_id
+                     WHERE t.batch_id=? AND t.deleted=0 AND b.acct_id=?
+                     ORDER BY t.sort_order, t.id""",
+                (batch_id, rb['acct_id']),
+            ).fetchall()
+        return jsonify({
+            'id':      rb['id'],
+            'tx_date': rb['tx_date'],
+            # Summed, not stored: a batch has no bill from outside to match, so
+            # its total is only ever what its legs currently say.
+            'total':   _fmt(sum(r['amount'] for r in legs)),
+            'legs': [{
+                'id':        r['id'],
+                'tx_date':   r['tx_date'],
+                'bucket_id': r['bucket_id'],
+                'bucket':    r['bucket'],
+                'amount':    _fmt(r['amount']),
+                'note':      r['note'] or '',
+                'posted':    bool(r['posted']),
+                'tag_id':    r['tag_id'],
+                'tag':       r['tag'],
+            } for r in legs],
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/refill-batches/<int:batch_id>/post', methods=['POST'])
+@login_required
+def post_refill_batch(batch_id):
+    """Post or unpost every leg of a refill at once.
+
+    The Settlement debit is left alone: it is its own ledger line with its own
+    status icon, and this button sits on the credits' line.
+    """
+    posted = 1 if (request.get_json(silent=True) or {}).get('posted', True) else 0
+    try:
+        with db_conn() as conn:
+            if not _own_batch(conn, batch_id):
+                return jsonify({'error': 'Refill not found'}), 404
+            cur = conn.execute(
+                "UPDATE transactions SET posted=? WHERE batch_id=? AND deleted=0",
+                (posted, batch_id),
+            )
+            conn.commit()
+        return jsonify({'ok': True, 'posted': bool(posted), 'count': cur.rowcount})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/refill-batches/<int:batch_id>', methods=['DELETE'])
+@login_required
+def delete_refill_batch(batch_id):
+    """Undo a whole refill run: the credits and the debit that funded them.
+
+    Both sides go in one transaction. Dropping only the credits would leave
+    Settlement paying for money no bucket shows any more, which is the one way
+    this row could make the account's own balance wrong.
+    """
+    try:
+        with db_conn() as conn:
+            rb = _own_batch(conn, batch_id, "rb.id, rb.settle_tx_id")
+            if not rb:
+                return jsonify({'error': 'Refill not found'}), 404
+            cur = conn.execute(
+                "UPDATE transactions SET deleted=1, batch_id=NULL"
+                " WHERE batch_id=? AND deleted=0", (batch_id,),
+            )
+            count = cur.rowcount
+            # Legs already in the trash keep their pointer until now; clear it
+            # too, so restoring one brings back an ordinary refill.
+            conn.execute("UPDATE transactions SET batch_id=NULL WHERE batch_id=?",
+                         (batch_id,))
+            if rb['settle_tx_id']:
+                conn.execute(
+                    "UPDATE transactions SET deleted=1 WHERE id=? AND deleted=0",
+                    (rb['settle_tx_id'],),
+                )
+            conn.execute("DELETE FROM refill_batches WHERE id=?", (batch_id,))
+            conn.commit()
+        return jsonify({'ok': True, 'count': count,
+                        'deleted_settlement': bool(rb['settle_tx_id'])})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
