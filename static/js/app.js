@@ -1254,32 +1254,41 @@ const Transactions = {
   _PAGE: 20,
   _target: parseInt(sessionStorage.getItem('txShown')) || 20,
 
-  // Which splits are expanded, kept across reloads the same way the "More"
+  // Two kinds of row stand for several transactions: a split purchase and a
+  // refill run. Both are addressed by one key -- "s12", "r3" -- so expanding,
+  // caching and reopening is the same code for either, and a row can only ever
+  // belong to one of them.
+  _groupKey: t => t.split_id ? `s${t.split_id}` : t.batch_id ? `r${t.batch_id}` : null,
+  _groupUrl: key => key[0] === 's'
+    ? `/api/splits/${key.slice(1)}`
+    : `/api/refill-batches/${key.slice(1)}`,
+
+  // Which of them are expanded, kept across reloads the same way the "More"
   // count is: a refetch after an edit must not collapse the row you were
   // just working inside.
-  _open: new Set(JSON.parse(sessionStorage.getItem('txOpenSplits') || '[]')),
-  _legs: {},     // split_id -> legs, cached so collapsing and reopening is free
+  _open: new Set(JSON.parse(sessionStorage.getItem('txOpenGroups') || '[]')),
+  _legs: {},     // group key -> legs, cached so collapsing and reopening is free
   _data: null,   // last payload, so a toggle can repaint without refetching
 
   _persistOpen() {
-    sessionStorage.setItem('txOpenSplits', JSON.stringify([...this._open]));
+    sessionStorage.setItem('txOpenGroups', JSON.stringify([...this._open]));
   },
 
-  async _fetchLegs(splitId) {
-    if (!this._legs[splitId]) {
-      this._legs[splitId] = (await api('GET', `/api/splits/${splitId}`)).legs;
+  async _fetchLegs(key) {
+    if (!this._legs[key]) {
+      this._legs[key] = (await api('GET', this._groupUrl(key))).legs;
     }
-    return this._legs[splitId];
+    return this._legs[key];
   },
 
-  async toggleSplit(splitId) {
-    if (this._open.has(splitId)) {
-      this._open.delete(splitId);
+  async toggleGroup(key) {
+    if (this._open.has(key)) {
+      this._open.delete(key);
     } else {
       try {
-        await this._fetchLegs(splitId);
+        await this._fetchLegs(key);
       } catch (e) { showError(e.message); return; }
-      this._open.add(splitId);
+      this._open.add(key);
     }
     this._persistOpen();
     if (this._data) this.render(this._data);
@@ -1305,12 +1314,13 @@ const Transactions = {
     });
     try {
       const data = await api('GET', `/api/transactions?${params}`);
-      // Splits whose rows are on this page and were left open: fetch their
-      // lines before painting, so a reload opens straight back up instead of
-      // flashing collapsed and then jumping.
+      // Rows on this page that were left open: fetch their lines before
+      // painting, so a reload opens straight back up instead of flashing
+      // collapsed and then jumping.
       const reopen = (data.transactions || [])
-        .filter(t => t.split_id && this._open.has(t.split_id))
-        .map(t => this._fetchLegs(t.split_id).catch(() => null));
+        .map(t => this._groupKey(t))
+        .filter(k => k && this._open.has(k))
+        .map(k => this._fetchLegs(k).catch(() => null));
       if (reopen.length) await Promise.all(reopen);
       this.render(data);
     } catch (e) { showError(e.message); }
@@ -1327,23 +1337,30 @@ const Transactions = {
     } else {
       const html = rows.map((t, i) => {
         // A split is one purchase shown as one line: the amount that left the
-        // account, with its own lines hidden underneath until asked for.
+        // account, with its own lines hidden underneath until asked for. A
+        // refill run is the same idea the other way round -- one top-up, one
+        // credit per bucket -- and folds the same way.
         const split = !!t.split_id;
-        const open  = split && this._open.has(t.split_id);
+        const batch = !!t.batch_id;
+        const key   = this._groupKey(t);
+        const open  = !!key && this._open.has(key);
         const posted = t.part_posted
           ? `<i class="bi bi-circle-half status-pending" title="Some lines posted" aria-label="Partly posted" role="img"></i>`
           : t.posted
           ? `<i class="bi bi-check-circle-fill status-posted" title="Posted" aria-label="Posted" role="img"></i>`
           : `<i class="bi bi-circle status-pending" title="Pending" aria-label="Pending" role="img"></i>`;
-        // Post, edit and delete all act on the whole purchase, because the row
-        // they sit on stands for the whole purchase.
+        // Post, edit and delete all act on the whole purchase -- or the whole
+        // run -- because the row they sit on stands for it.
+        const setPosted = p => split ? `Split.setPosted(${t.split_id}, ${p})`
+                              : batch ? `Refill.setPosted(${t.batch_id}, ${p})`
+                              : p ? `Transactions.post(${t.id})` : `Transactions.unpost(${t.id})`;
         const postBtn = t.posted
-          ? `<button class="action-btn action-btn-post" onclick="${split ? `Split.setPosted(${t.split_id}, false)` : `Transactions.unpost(${t.id})`}" title="Unpost"><i class="bi bi-x-circle"></i></button>`
-          : `<button class="action-btn action-btn-post" onclick="${split ? `Split.setPosted(${t.split_id}, true)` : `Transactions.post(${t.id})`}" title="Post"><i class="bi bi-check-circle"></i></button>`;
+          ? `<button class="action-btn action-btn-post" onclick="${setPosted(false)}" title="Unpost"><i class="bi bi-x-circle"></i></button>`
+          : `<button class="action-btn action-btn-post" onclick="${setPosted(true)}" title="Post"><i class="bi bi-check-circle"></i></button>`;
         // The disclosure control belongs with the row it opens, next to the
         // day it happened — not as another icon in the Actions column.
-        const toggle = split
-          ? `<button class="tx-split-toggle" onclick="Transactions.toggleSplit(${t.split_id})"
+        const toggle = key
+          ? `<button class="tx-split-toggle" onclick="Transactions.toggleGroup('${key}')"
                      aria-expanded="${open}" title="${open ? 'Hide lines' : `Show ${t.legs} lines`}">
                <i class="bi bi-chevron-${open ? 'down' : 'right'}"></i></button>`
           : '';
@@ -1357,16 +1374,18 @@ const Transactions = {
                <button onclick="Transactions.move(${t.id}, 'down')" title="Move down"${canDown ? '' : ' disabled'}><i class="bi bi-chevron-down"></i></button>
              </span>`
           : '';
-        // A split's own bucket and note belong to its leading line, not to the
-        // purchase, so the leg count and the vendor stand in for them.
-        const bucketCell = split
+        // A folded row's own bucket and note belong to its leading line, not to
+        // the purchase or the run, so the leg count and the vendor stand in for
+        // them. A refill already says "Refill" in the note, so the count is all
+        // the bucket cell has to add.
+        const bucketCell = key
           ? `<span class="badge bg-light text-secondary border" style="font-size:.75rem">${t.legs} buckets</span>`
           : `<span class="badge bg-light text-secondary border" style="font-size:.75rem">${esc(t.bucket)}</span>${t.linked_tx_id ? ' <span class="badge bg-secondary" style="font-size:.7rem">Transfer</span>' : ''}`;
         const mismatch = t.total_mismatch !== undefined
           ? ` <i class="bi bi-exclamation-triangle-fill text-warning" title="The lines add up to ${fmt(t.amount)}, but the bill was ${fmt(t.total_mismatch)}"></i>`
           : '';
 
-        const legRows = (open ? (this._legs[t.split_id] || []) : []).map(l => `
+        const legRows = (open ? (this._legs[key] || []) : []).map(l => `
         <tr class="tx-leg${l.posted ? '' : ' table-row-pending'}">
           <td class="tx-leg-gutter"></td>
           <td style="white-space:nowrap">
@@ -1387,14 +1406,14 @@ const Transactions = {
           <td class="text-muted font-monospace tx-date-cell" style="font-size:.82rem">${toggle}${t.tx_date}${spinner}</td>
           <td style="white-space:nowrap">${bucketCell}</td>
           <td class="text-muted small text-truncate" style="max-width:240px" title="${esc(t.note)}">${esc(t.note)}${mismatch}</td>
-          <td class="d-none d-md-table-cell">${split ? '' : this._tagCell(t)}</td>
+          <td class="d-none d-md-table-cell">${key ? '' : this._tagCell(t)}</td>
           <td class="text-end font-monospace ${amtClass(t.amount)}">${fmt(t.amount, true)}</td>
           <td class="text-end font-monospace ${balClass(t.balance)}">${fmt(t.balance)}</td>
           <td class="text-center">${posted}</td>
           <td class="text-center" style="white-space:nowrap">
             ${postBtn}
-            <button class="action-btn action-btn-edit mx-1" onclick="${split ? `Split.openEdit(${t.split_id})` : `Transactions.openEdit(${t.id})`}" title="${split ? 'Edit split' : 'Edit'}"><i class="bi bi-pencil"></i></button>
-            <button class="action-btn action-btn-delete" onclick="${split ? `Split.deleteAll(${t.split_id}, ${t.legs})` : `Transactions.delete(${t.id}, ${t.linked_tx_id ?? 'null'})`}" title="Delete"><i class="bi bi-trash"></i></button>
+            ${batch ? '' : `<button class="action-btn action-btn-edit mx-1" onclick="${split ? `Split.openEdit(${t.split_id})` : `Transactions.openEdit(${t.id})`}" title="${split ? 'Edit split' : 'Edit'}"><i class="bi bi-pencil"></i></button>`}
+            <button class="action-btn action-btn-delete${batch ? ' ms-1' : ''}" onclick="${split ? `Split.deleteAll(${t.split_id}, ${t.legs})` : batch ? `Refill.deleteAll(${t.batch_id}, ${t.legs})` : `Transactions.delete(${t.id}, ${t.linked_tx_id ?? 'null'})`}" title="Delete"><i class="bi bi-trash"></i></button>
           </td>
         </tr>${legRows}`;
       }).join('');
@@ -1773,7 +1792,7 @@ const BucketDetail = {
       return `
       <tr class="${t.posted ? '' : 'table-row-pending'}">
         <td class="text-muted font-monospace" style="font-size:.82rem">${t.tx_date}</td>
-        <td class="text-muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.note)}${t.linked_tx_id ? ' <span class="badge bg-secondary" style="font-size:.7rem">Transfer</span>' : ''}${t.split_id ? ' <span class="badge bg-light text-secondary border" style="font-size:.7rem" title="One line of a split purchase"><i class="bi bi-diagram-2"></i></span>' : ''}</td>
+        <td class="text-muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.note)}${t.linked_tx_id ? ' <span class="badge bg-secondary" style="font-size:.7rem">Transfer</span>' : ''}${t.split_id ? ' <span class="badge bg-light text-secondary border" style="font-size:.7rem" title="One line of a split purchase"><i class="bi bi-diagram-2"></i></span>' : ''}${t.batch_id ? ' <span class="badge bg-light text-secondary border" style="font-size:.7rem" title="One bucket of a Refill All run"><i class="bi bi-arrow-repeat"></i></span>' : ''}</td>
         <td class="d-none d-md-table-cell">${this._tagCell(t)}</td>
         <td class="text-end font-monospace ${amtClass(t.amount)}">${fmt(t.amount, true)}</td>
         <td class="text-end font-monospace ${balClass(t.running)}">${fmt(t.running)}</td>
@@ -3661,12 +3680,12 @@ const Split = {
       if (this.splitId) {
         payload.total = parseFloat($('splitTotal').value) || 0;
         await api('PUT', `/api/splits/${this.splitId}`, payload);
-        delete Transactions._legs[this.splitId];
+        delete Transactions._legs[`s${this.splitId}`];
       } else {
         const res = await api('POST', `/api/transactions/${this.txId}/split`, payload);
         // Open the new split straight away: the point of splitting is to see
         // the lines, so landing back on a collapsed row would hide the result.
-        Transactions._open.add(res.split_id);
+        Transactions._open.add(`s${res.split_id}`);
         Transactions._persistOpen();
       }
       this.modal.hide();
@@ -3684,9 +3703,9 @@ const Split = {
     if (!ok) return;
     try {
       await api('POST', `/api/splits/${this.splitId}/unsplit`);
-      Transactions._open.delete(this.splitId);
+      Transactions._open.delete(`s${this.splitId}`);
       Transactions._persistOpen();
-      delete Transactions._legs[this.splitId];
+      delete Transactions._legs[`s${this.splitId}`];
       this.modal.hide();
       toast('Back to one transaction.');
       this._refresh();
@@ -3703,9 +3722,9 @@ const Split = {
     if (!ok) return;
     try {
       await api('DELETE', `/api/splits/${splitId}`);
-      Transactions._open.delete(splitId);
+      Transactions._open.delete(`s${splitId}`);
       Transactions._persistOpen();
-      delete Transactions._legs[splitId];
+      delete Transactions._legs[`s${splitId}`];
       toast('Moved to trash.');
       this._refresh();
     } catch (e) { showError(e.message); }
@@ -3714,7 +3733,46 @@ const Split = {
   async setPosted(splitId, posted) {
     try {
       await api('POST', `/api/splits/${splitId}/post`, { posted });
-      delete Transactions._legs[splitId];
+      delete Transactions._legs[`s${splitId}`];
+      this._refresh();
+    } catch (e) { showError(e.message); }
+  },
+};
+
+// A refill run folded into one ledger line. There is no dialog here and no
+// edit: the app cut this up, not the user, and each leg's amount came from its
+// own bucket's budget, so the only things that act on the run as a whole are
+// posting it and undoing it.
+const Refill = {
+  // Only the ledger has a rolled-up row, so that is the only page to come back
+  // to -- but the bucket cards hold the balances this just moved.
+  async _refresh() {
+    Buckets.load();
+    await Transactions.load();
+  },
+
+  _forget(batchId) {
+    Transactions._open.delete(`r${batchId}`);
+    Transactions._persistOpen();
+    delete Transactions._legs[`r${batchId}`];
+  },
+
+  async deleteAll(batchId, legs) {
+    const ok = await confirm(`Undo this refill of ${legs} buckets? The `
+      + 'Settlement debit that funded it goes to the trash with them.');
+    if (!ok) return;
+    try {
+      await api('DELETE', `/api/refill-batches/${batchId}`);
+      this._forget(batchId);
+      toast('Moved to trash.');
+      this._refresh();
+    } catch (e) { showError(e.message); }
+  },
+
+  async setPosted(batchId, posted) {
+    try {
+      await api('POST', `/api/refill-batches/${batchId}/post`, { posted });
+      delete Transactions._legs[`r${batchId}`];
       this._refresh();
     } catch (e) { showError(e.message); }
   },

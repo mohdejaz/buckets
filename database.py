@@ -152,6 +152,33 @@ def init_db(seed=True):
             FOREIGN KEY (user_id) REFERENCES users(id)
         );
 
+        -- One run of "Refill All": the top-up of several buckets, funded by a
+        -- single debit on Settlement. The user never cut this up -- the app
+        -- did, one credit per bucket -- so the ledger folds the credits back
+        -- into the one line the user actually asked for and keeps the legs
+        -- underneath it.
+        --
+        -- Unlike tx_splits there is no `total` column. A split's total is a
+        -- bill from outside that the legs must keep matching; a batch has no
+        -- such figure to answer to -- what it moved is whatever its legs say,
+        -- so the ledger sums them and the two can never disagree.
+        --
+        -- settle_tx_id is the offsetting Settlement debit. It keeps its own
+        -- ledger line, the way both halves of a transfer do, and is held here
+        -- so that deleting the batch takes the funding side with it instead of
+        -- leaving Settlement short.
+        CREATE TABLE IF NOT EXISTS refill_batches (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id      INTEGER NOT NULL,
+            acct_id      INTEGER NOT NULL,
+            tx_date      TEXT NOT NULL,
+            settle_tx_id INTEGER,
+            FOREIGN KEY (user_id)      REFERENCES users(id),
+            FOREIGN KEY (acct_id)      REFERENCES accounts(id),
+            FOREIGN KEY (settle_tx_id) REFERENCES transactions(id)
+                ON DELETE SET NULL
+        );
+
         CREATE TABLE IF NOT EXISTS transactions (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
             tx_date   TEXT NOT NULL,
@@ -420,6 +447,35 @@ def init_db(seed=True):
                 "UPDATE transactions SET split_id=? WHERE receipt_id=?",
                 (cur.lastrowid, r['rid']),
             )
+        conn.commit()
+
+    # ── Schema migration: add batch_id to transactions ───────────────────
+    # Points a refill credit at the "Refill All" run it was part of. NULL --
+    # the normal case, and the case for every single-bucket refill -- means the
+    # row stands on its own and the ledger renders it exactly as before.
+    #
+    # The Settlement debit that funds the run is deliberately left NULL here:
+    # folding it in with the credits would make the rolled-up line sum to zero,
+    # so it keeps its own row and the batch points at it instead.
+    #
+    # ON DELETE SET NULL so dropping a batch leaves its legs behind as ordinary
+    # refills rather than taking the money with it.
+    #
+    # Refills already in the ledger stay as they are -- there is no backfill
+    # here, unlike the one that carried scanned receipts onto splits above. A
+    # receipt_id said exactly which rows belonged together; a past refill left
+    # no such mark, so they could only be regrouped by guessing from note and
+    # date, and two runs on one day -- or a single refill alongside a run --
+    # would be merged into a line that claims to be one refill and never was.
+    if 'batch_id' not in tx_cols:
+        cur.execute(
+            "ALTER TABLE transactions ADD COLUMN batch_id INTEGER"
+            " REFERENCES refill_batches(id) ON DELETE SET NULL"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transactions_batch"
+            " ON transactions(batch_id)"
+        )
         conn.commit()
 
     # ── Schema migration: add sort_order to transactions ────────────────
