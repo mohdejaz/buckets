@@ -327,6 +327,79 @@ def _own_tx(conn, tx_id, columns="t.id"):
     ).fetchone()
 
 
+def _own_split(conn, split_id, columns="s.id"):
+    """A split the signed-in user owns. Splits hang off the user, like tags."""
+    return conn.execute(
+        f"SELECT {columns} FROM tx_splits s WHERE s.id=? AND s.user_id=?",
+        (split_id, current_user_id()),
+    ).fetchone()
+
+
+def _check_split_lines(conn, lines):
+    """Validate submitted split legs → (prepared, acct_id, error).
+
+    prepared is a list of (tx_id or None, bucket_id, amount, note).
+    """
+    if len(lines) < 2:
+        return None, None, 'A split needs at least two lines.'
+    owned = {
+        r['id']: r for r in conn.execute(
+            """SELECT b.id, b.name, b.archived, b.acct_id FROM buckets b
+               JOIN accounts a ON a.id = b.acct_id WHERE a.user_id=?""",
+            (current_user_id(),),
+        ).fetchall()
+    }
+    prepared, acct_id = [], None
+    for i, line in enumerate(lines, 1):
+        bucket = owned.get(line.get('bucket_id'))
+        amount = _fmt(line.get('amount', 0))
+        if not bucket:
+            return None, None, f'Line {i}: pick a bucket.'
+        if bucket['archived']:
+            return None, None, f'Line {i}: "{bucket["name"]}" is archived.'
+        if amount == 0:
+            return None, None, f'Line {i}: amount cannot be zero.'
+        # Legs must share one account or the ledger line would be summing
+        # money that never left the account the row is listed under.
+        if acct_id is None:
+            acct_id = bucket['acct_id']
+        elif bucket['acct_id'] != acct_id:
+            return None, None, 'Every line must be in the same account.'
+        prepared.append((line.get('tx_id'), bucket['id'], amount,
+                         (line.get('note') or '').strip()))
+    return prepared, acct_id, None
+
+
+def _check_split_overdraft(conn, prepared, exclude_ids):
+    """Would this set of legs overdraw a bucket? Returns an error or None.
+
+    The balance is read with the split's current legs excluded, so an edit is
+    checked against what the bucket holds *without* the old allocation —
+    otherwise moving money between two legs of the same split would look like
+    spending it twice.
+    """
+    need = {}
+    for _tx, bucket_id, amount, _note in prepared:
+        need[bucket_id] = _fmt(need.get(bucket_id, 0) + amount)
+    for bucket_id, amount in need.items():
+        if amount >= 0:
+            continue
+        sql = ("SELECT COALESCE(SUM(amount),0) FROM transactions"
+               " WHERE bucket_id=? AND deleted=0")
+        args = [bucket_id]
+        if exclude_ids:
+            sql += f" AND id NOT IN ({','.join('?' * len(exclude_ids))})"
+            args += list(exclude_ids)
+        balance = _fmt(conn.execute(sql, args).fetchone()[0])
+        if balance + amount < 0:
+            name = conn.execute(
+                "SELECT name FROM buckets WHERE id=?", (bucket_id,)
+            ).fetchone()['name']
+            return (f'"{name}" only holds ${balance:.2f} but ${-amount:.2f} is '
+                    f'allocated to it — refill or reassign first.')
+    return None
+
+
 def _own_group(conn, group_id, columns="bg.id"):
     """A bucket group the signed-in user owns, via the account it belongs to."""
     return conn.execute(
@@ -1102,7 +1175,7 @@ def get_bucket_transactions(bkt_id):
             # the client does it on what it already has.
             rows = conn.execute(
                 """SELECT t.id, t.tx_date, t.amount, t.note, t.posted,
-                          t.linked_tx_id, t.tag_id, tg.name AS tag
+                          t.linked_tx_id, t.tag_id, t.split_id, tg.name AS tag
                    FROM transactions t
                    LEFT JOIN tags tg ON tg.id = t.tag_id
                    WHERE t.bucket_id=? AND t.deleted=0
@@ -1116,6 +1189,10 @@ def get_bucket_transactions(bkt_id):
                 running = round(running + _fmt(r['amount']), 2)
                 transactions.append({
                     'id':           r['id'],
+                    # A bucket sees only its own line of a split, so the row
+                    # needs to say which purchase it came from — editing it has
+                    # to go to the split, where the lines still add up.
+                    'split_id':     r['split_id'],
                     'tx_date':      r['tx_date'],
                     'amount':       _fmt(r['amount']),
                     'note':         r['note'] or '',
@@ -1536,55 +1613,128 @@ def get_transactions():
                 return jsonify({'transactions': [], 'total': 0, 'pending': 0,
                                 'page': 1, 'pages': 0})
 
+            # The ledger lists one line per purchase, not per transaction. A
+            # split — a bill paid as one amount but filed across several
+            # buckets — collapses to the single figure that left the account,
+            # the way the bank statement shows it; its legs are fetched
+            # separately when the row is expanded. An unsplit transaction, the
+            # normal case, is a group of one and renders exactly as before.
+            #
+            # The grouping has to happen in SQL and not in the browser because
+            # the page is cut with LIMIT/OFFSET: collapsing rows after they
+            # arrive would make every page a different length and leave
+            # "Showing 20 of 200" lying.
+            #
             # The balance shown against a row is the account's balance as of
             # that transaction, which is a running total over the ledger in
             # date order — so the window function works it out once, in the
-            # order the rows are booked, and the page is taken from that.
-            ledger_sql = """
-                FROM (SELECT t.*, SUM(t.amount) OVER (
-                                   ORDER BY t.tx_date, t.sort_order, t.id
-                                 ) AS running
-                        FROM transactions t
-                        JOIN buckets ab ON ab.id = t.bucket_id
-                       WHERE ab.acct_id = ? AND t.deleted=0) t
-                JOIN buckets b ON b.id = t.bucket_id
-                """ + _QUALIFY_JOIN + """
-                LEFT JOIN tags tg ON tg.id = t.tag_id
+            # order the rows are booked, and the page is taken from that. For a
+            # split, the balance that matters is the one after its *last* leg,
+            # which is what the bank shows once the whole bill has cleared;
+            # rn=1 picks it out.
+            ledger_cte = """
+                WITH ledger AS (
+                    SELECT t.id, t.tx_date, t.bucket_id, t.amount, t.note,
+                           t.posted, t.linked_tx_id, t.tag_id, t.sort_order,
+                           t.split_id,
+                           COALESCE('s' || t.split_id, 't' || t.id) AS group_key,
+                           SUM(t.amount) OVER (
+                             ORDER BY t.tx_date, t.sort_order, t.id
+                           ) AS running
+                      FROM transactions t
+                      JOIN buckets ab ON ab.id = t.bucket_id
+                     WHERE ab.acct_id = ? AND t.deleted = 0
+                )
             """
             params = [acct_id]
 
             total = conn.execute(
-                "SELECT COUNT(*) " + ledger_sql, params).fetchone()[0]
+                ledger_cte
+                + " SELECT COUNT(*) FROM (SELECT 1 FROM ledger GROUP BY group_key)",
+                params,
+            ).fetchone()[0]
             # Drives the "Post All" button: it labels itself with this and
-            # stays hidden once the ledger is fully posted.
+            # stays hidden once the ledger is fully posted. Counted in
+            # transactions rather than groups, because that is what it posts.
             pending = conn.execute(
-                "SELECT COUNT(*) " + ledger_sql + " WHERE t.posted=0", params
+                ledger_cte + " SELECT COUNT(*) FROM ledger WHERE posted = 0",
+                params,
             ).fetchone()[0]
             offset = (page - 1) * per_page
             rows   = conn.execute(
-                f"SELECT t.id, t.tx_date, {_QUALIFIED_NAME} AS bucket, t.bucket_id,"
-                "       t.amount, t.note, t.posted, t.linked_tx_id, t.running,"
-                "       t.tag_id, tg.name AS tag "
-                + ledger_sql
-                + " ORDER BY t.tx_date DESC, t.sort_order DESC, t.id DESC LIMIT ? OFFSET ?",
+                ledger_cte + f"""
+                , ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                               PARTITION BY group_key
+                               ORDER BY tx_date DESC, sort_order DESC, id DESC
+                             ) AS rn
+                      FROM ledger
+                ), grouped AS (
+                    SELECT group_key,
+                           MAX(tx_date)                          AS tx_date,
+                           SUM(amount)                           AS amount,
+                           COUNT(*)                              AS legs,
+                           MIN(posted)                           AS all_posted,
+                           MAX(posted)                           AS any_posted,
+                           MAX(split_id)                         AS split_id,
+                           MAX(sort_order)                       AS sort_order,
+                           MAX(CASE WHEN rn=1 THEN running      END) AS running,
+                           MAX(CASE WHEN rn=1 THEN id           END) AS anchor_id,
+                           MAX(CASE WHEN rn=1 THEN bucket_id    END) AS bucket_id,
+                           MAX(CASE WHEN rn=1 THEN note         END) AS note,
+                           MAX(CASE WHEN rn=1 THEN tag_id       END) AS tag_id,
+                           MAX(CASE WHEN rn=1 THEN linked_tx_id END) AS linked_tx_id
+                      FROM ranked
+                     GROUP BY group_key
+                     ORDER BY tx_date DESC, sort_order DESC, anchor_id DESC
+                     LIMIT ? OFFSET ?
+                )
+                SELECT gr.*, {_QUALIFIED_NAME} AS bucket, tg.name AS tag,
+                       s.vendor AS vendor, s.total AS split_total
+                  FROM grouped gr
+                  LEFT JOIN buckets b ON b.id = gr.bucket_id
+                  """ + _QUALIFY_JOIN + """
+                  LEFT JOIN tags tg ON tg.id = gr.tag_id
+                  LEFT JOIN tx_splits s ON s.id = gr.split_id
+                 ORDER BY gr.tx_date DESC, gr.sort_order DESC, gr.anchor_id DESC
+                """,
                 params + [per_page, offset],
             ).fetchall()
 
             transactions = []
             for r in rows:
-                transactions.append({
-                    'id':           r['id'],
+                legs = r['legs']
+                amount = _fmt(r['amount'])
+                tx = {
+                    'id':           r['anchor_id'],
                     'tx_date':      r['tx_date'],
                     'bucket':       r['bucket'],
                     'bucket_id':    r['bucket_id'],
-                    'amount':       _fmt(r['amount']),
+                    'amount':       amount,
                     'note':         r['note'] or '',
-                    'posted':       bool(r['posted']),
+                    'posted':       bool(r['all_posted']),
                     'linked_tx_id': r['linked_tx_id'],
                     'tag_id':       r['tag_id'],
                     'tag':          r['tag'],
                     'balance':      _fmt(r['running']),
-                })
+                }
+                if r['split_id']:
+                    # The vendor replaces the leading leg's note, and the leg
+                    # count replaces its bucket, because neither stands for the
+                    # purchase as a whole.
+                    tx.update({
+                        'split_id':    r['split_id'],
+                        'legs':        legs,
+                        'vendor':      r['vendor'] or '',
+                        'note':        r['vendor'] or (r['note'] or ''),
+                        'part_posted': bool(r['any_posted']) and not bool(r['all_posted']),
+                    })
+                    # Can't happen while every write checks it, so surface it
+                    # rather than quietly showing a figure that isn't the bill.
+                    declared = _fmt(r['split_total'])
+                    if declared != amount:
+                        tx['total_mismatch'] = declared
+                transactions.append(tx)
 
         pages = max(1, (total + per_page - 1) // per_page)
         return jsonify({
@@ -1656,9 +1806,20 @@ def update_transaction(tx_id):
         with db_conn() as conn:
             if amount == 0:
                 return jsonify({'error': 'Amount cannot be zero.'}), 400
-            existing = _own_tx(conn, tx_id, "t.tag_id")
+            existing = _own_tx(conn, tx_id, "t.tag_id, t.split_id, t.amount, t.tx_date")
             if not existing:
                 return jsonify({'error': 'Transaction not found'}), 404
+            # A leg's note, bucket and tag are its own business, but its amount
+            # and date are the split's: let either move here and the legs would
+            # stop adding up to the bill, or drift onto another day and be
+            # listed apart from the rest.
+            if existing['split_id'] and (amount != _fmt(existing['amount'])
+                                         or tx_date != existing['tx_date']):
+                return jsonify({
+                    'error': 'This is one line of a split — change its amount or '
+                             'date in the split editor, so the lines keep adding '
+                             'up to the bill.'
+                }), 400
             bucket = _own_bucket(conn, bucket_id, "b.name, b.archived")
             if not bucket:
                 return jsonify({'error': 'Bucket not found'}), 404
@@ -1697,9 +1858,17 @@ def update_transaction(tx_id):
 def delete_transaction(tx_id):
     try:
         with db_conn() as conn:
-            row = _own_tx(conn, tx_id, "t.linked_tx_id")
+            row = _own_tx(conn, tx_id, "t.linked_tx_id, t.split_id")
             if not row:
                 return jsonify({'error': 'Transaction not found'}), 404
+            # Dropping one leg on its own would leave the others adding up to
+            # less than the bill, so the ledger line would stop matching the
+            # bank. Both ways out of that go through the split.
+            if row['split_id']:
+                return jsonify({
+                    'error': 'This is one line of a split — remove the line in the '
+                             'split editor, or unsplit the transaction first.'
+                }), 400
             linked_id = row['linked_tx_id']
             if linked_id:
                 conn.execute("UPDATE transactions SET deleted=1 WHERE id IN (?,?)", (tx_id, linked_id))
@@ -1977,6 +2146,301 @@ def move_transaction(tx_id):
             )
             conn.commit()
         return jsonify({'ok': True, 'moved': True})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/transactions/<int:tx_id>/split', methods=['POST'])
+@login_required
+def split_transaction(tx_id):
+    """Break one transaction into several lines under a single ledger line.
+
+    The original row becomes the first leg instead of being replaced, so its
+    posted flag, tag and place in the day's order all survive — and unsplit
+    can put it back as it was. New legs inherit the original's posted state,
+    because the bill cleared the bank as one amount.
+    """
+    data   = request.json or {}
+    vendor = (data.get('vendor') or '').strip()[:60]
+    lines  = data.get('lines') or []
+    try:
+        with db_conn() as conn:
+            tx = _own_tx(conn, tx_id, "t.id, t.amount, t.tx_date, t.posted,"
+                                      " t.split_id, t.linked_tx_id, t.bucket_id,"
+                                      " t.sort_order")
+            if not tx:
+                return jsonify({'error': 'Transaction not found'}), 404
+            if tx['split_id']:
+                return jsonify({'error': 'That transaction is already split.'}), 400
+            # A transfer is already a pair of rows standing for one movement;
+            # splitting one half would leave the two sides disagreeing.
+            if tx['linked_tx_id']:
+                return jsonify({'error': 'A transfer cannot be split.'}), 400
+
+            prepared, acct_id, err = _check_split_lines(conn, lines)
+            if err:
+                return jsonify({'error': err}), 400
+
+            total = _fmt(tx['amount'])
+            if _fmt(sum(a for _i, _b, a, _n in prepared)) != total:
+                return jsonify({
+                    'error': f'The lines have to add up to ${total:.2f}, '
+                             f'the amount that left the account.'
+                }), 400
+
+            home = conn.execute("SELECT acct_id FROM buckets WHERE id=?",
+                                (tx['bucket_id'],)).fetchone()['acct_id']
+            if acct_id != home:
+                return jsonify({
+                    'error': 'Every line must be in the same account as the '
+                             'transaction.'
+                }), 400
+
+            err = _check_split_overdraft(conn, prepared, [tx_id])
+            if err:
+                return jsonify({'error': err}), 400
+
+            cur = conn.execute(
+                "INSERT INTO tx_splits (user_id, vendor, total) VALUES (?,?,?)",
+                (current_user_id(), vendor, total),
+            )
+            split_id = cur.lastrowid
+            first, rest = prepared[0], prepared[1:]
+            conn.execute(
+                "UPDATE transactions SET bucket_id=?, amount=?, note=?, split_id=?"
+                " WHERE id=?",
+                (first[1], first[2], first[3], split_id, tx_id),
+            )
+            # The extra legs take the original row's rank in its day, so the
+            # ledger line stays exactly where it was: splitting a transaction
+            # should not shuffle it to the end of its day. A shared rank is
+            # fine — the ledger breaks ties on id.
+            for _tx, bucket_id, amount, note in rest:
+                conn.execute(
+                    "INSERT INTO transactions"
+                    " (tx_date, bucket_id, amount, note, posted, split_id, sort_order)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    (tx['tx_date'], bucket_id, amount, note, tx['posted'],
+                     split_id, tx['sort_order']),
+                )
+            conn.commit()
+        return jsonify({'split_id': split_id, 'legs': len(prepared)}), 201
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/splits/<int:split_id>')
+@login_required
+def get_split(split_id):
+    """The lines behind one ledger row — what the expander asks for."""
+    try:
+        with db_conn() as conn:
+            sp = _own_split(conn, split_id, "s.id, s.vendor, s.total")
+            if not sp:
+                return jsonify({'error': 'Split not found'}), 404
+            legs = conn.execute(
+                f"""SELECT t.id, t.tx_date, t.bucket_id, {_QUALIFIED_NAME} AS bucket,
+                           t.amount, t.note, t.posted, t.tag_id, tg.name AS tag
+                      FROM transactions t
+                      JOIN buckets b ON b.id = t.bucket_id
+                      {_QUALIFY_JOIN}
+                      LEFT JOIN tags tg ON tg.id = t.tag_id
+                     WHERE t.split_id=? AND t.deleted=0
+                     ORDER BY t.sort_order, t.id""",
+                (split_id,),
+            ).fetchall()
+        return jsonify({
+            'id':     sp['id'],
+            'vendor': sp['vendor'] or '',
+            'total':  _fmt(sp['total']),
+            'legs': [{
+                'id':        r['id'],
+                'tx_date':   r['tx_date'],
+                'bucket_id': r['bucket_id'],
+                'bucket':    r['bucket'],
+                'amount':    _fmt(r['amount']),
+                'note':      r['note'] or '',
+                'posted':    bool(r['posted']),
+                'tag_id':    r['tag_id'],
+                'tag':       r['tag'],
+            } for r in legs],
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/splits/<int:split_id>', methods=['PUT'])
+@login_required
+def update_split(split_id):
+    """Re-cut a split.
+
+    Lines carrying a tx_id are updated in place, lines without one are
+    inserted, and any existing leg the client left out is soft-deleted.
+    Matching on tx_id rather than rebuilding from scratch is what carries a
+    leg's posted flag, tag and ordering through an edit.
+    """
+    data  = request.json or {}
+    lines = data.get('lines') or []
+    try:
+        with db_conn() as conn:
+            sp = _own_split(conn, split_id, "s.id, s.vendor, s.total")
+            if not sp:
+                return jsonify({'error': 'Split not found'}), 404
+
+            vendor = (data.get('vendor', sp['vendor']) or '').strip()[:60]
+            total  = _fmt(data.get('total', sp['total']))
+            if total == 0:
+                return jsonify({'error': 'A split total cannot be zero.'}), 400
+
+            existing = {
+                r['id']: r for r in conn.execute(
+                    "SELECT id, tx_date, posted, sort_order FROM transactions"
+                    " WHERE split_id=? AND deleted=0", (split_id,)
+                ).fetchall()
+            }
+            if not existing:
+                return jsonify({'error': 'Split not found'}), 404
+
+            prepared, _acct, err = _check_split_lines(conn, lines)
+            if err:
+                return jsonify({'error': err}), 400
+            if _fmt(sum(a for _i, _b, a, _n in prepared)) != total:
+                return jsonify({
+                    'error': f'The lines have to add up to ${total:.2f}.'
+                }), 400
+            for tx_id, *_rest in prepared:
+                if tx_id is not None and tx_id not in existing:
+                    return jsonify({'error': 'That line is not part of this split.'}), 400
+
+            err = _check_split_overdraft(conn, prepared, list(existing))
+            if err:
+                return jsonify({'error': err}), 400
+
+            # A new leg joins the day and posted state the split already has,
+            # so an edit never scatters one bill across two dates.
+            tx_date = min(r['tx_date'] for r in existing.values())
+            posted  = min(r['posted'] for r in existing.values())
+            rank    = min(r['sort_order'] for r in existing.values())
+
+            kept = set()
+            for tx_id, bucket_id, amount, note in prepared:
+                if tx_id is None:
+                    cur = conn.execute(
+                        "INSERT INTO transactions"
+                        " (tx_date, bucket_id, amount, note, posted, split_id,"
+                        "  sort_order) VALUES (?,?,?,?,?,?,?)",
+                        (tx_date, bucket_id, amount, note, posted, split_id, rank),
+                    )
+                    kept.add(cur.lastrowid)
+                else:
+                    conn.execute(
+                        "UPDATE transactions SET bucket_id=?, amount=?, note=?"
+                        " WHERE id=?", (bucket_id, amount, note, tx_id),
+                    )
+                    kept.add(tx_id)
+
+            # A dropped leg leaves the split as it goes: restoring it from the
+            # trash later must not quietly put the bill over its total.
+            gone = [i for i in existing if i not in kept]
+            if gone:
+                conn.execute(
+                    "UPDATE transactions SET deleted=1, split_id=NULL"
+                    f" WHERE id IN ({','.join('?' * len(gone))})", gone,
+                )
+            conn.execute("UPDATE tx_splits SET vendor=?, total=? WHERE id=?",
+                         (vendor, total, split_id))
+            conn.commit()
+        return jsonify({'split_id': split_id, 'legs': len(prepared)})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/splits/<int:split_id>', methods=['DELETE'])
+@login_required
+def delete_split(split_id):
+    """Soft-delete the whole purchase — what the ledger's delete button means
+    on a collapsed row, since that row stands for all of its lines."""
+    try:
+        with db_conn() as conn:
+            if not _own_split(conn, split_id):
+                return jsonify({'error': 'Split not found'}), 404
+            cur = conn.execute(
+                "UPDATE transactions SET deleted=1, split_id=NULL"
+                " WHERE split_id=? AND deleted=0", (split_id,),
+            )
+            conn.execute("DELETE FROM tx_splits WHERE id=?", (split_id,))
+            conn.commit()
+        return jsonify({'deleted': cur.rowcount})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/splits/<int:split_id>/post', methods=['POST'])
+@login_required
+def post_split(split_id):
+    """Post or unpost every line at once. The bill cleared the bank as one
+    amount, so its lines clear together."""
+    posted = 0 if (request.json or {}).get('posted') is False else 1
+    try:
+        with db_conn() as conn:
+            if not _own_split(conn, split_id):
+                return jsonify({'error': 'Split not found'}), 404
+            cur = conn.execute(
+                "UPDATE transactions SET posted=? WHERE split_id=? AND deleted=0",
+                (posted, split_id),
+            )
+            conn.commit()
+        return jsonify({'updated': cur.rowcount, 'posted': bool(posted)})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/splits/<int:split_id>/unsplit', methods=['POST'])
+@login_required
+def unsplit_split(split_id):
+    """Collapse a split back to the one transaction it was cut from.
+
+    The lowest-id leg is the row the split was made from, so that is the one
+    kept: it takes the whole total back and the rest are soft-deleted.
+    """
+    try:
+        with db_conn() as conn:
+            sp = _own_split(conn, split_id, "s.id, s.total, s.vendor")
+            if not sp:
+                return jsonify({'error': 'Split not found'}), 404
+            legs = conn.execute(
+                "SELECT id, bucket_id, note FROM transactions"
+                " WHERE split_id=? AND deleted=0 ORDER BY id", (split_id,)
+            ).fetchall()
+            if not legs:
+                return jsonify({'error': 'Split not found'}), 404
+
+            keep  = legs[0]
+            total = _fmt(sp['total'])
+            # It all lands in one bucket now, so that bucket has to carry the
+            # whole bill once the split's own legs are taken back out.
+            err = _check_split_overdraft(
+                conn, [(keep['id'], keep['bucket_id'], total, '')],
+                [r['id'] for r in legs],
+            )
+            if err:
+                return jsonify({'error': err}), 400
+
+            drop = [r['id'] for r in legs[1:]]
+            if drop:
+                conn.execute(
+                    "UPDATE transactions SET deleted=1, split_id=NULL"
+                    f" WHERE id IN ({','.join('?' * len(drop))})", drop,
+                )
+            # The surviving leg's own note described one line of the bill, so
+            # the vendor is the better label now that it stands for all of it.
+            conn.execute(
+                "UPDATE transactions SET amount=?, note=?, split_id=NULL WHERE id=?",
+                (total, sp['vendor'] or keep['note'] or '', keep['id']),
+            )
+            conn.execute("DELETE FROM tx_splits WHERE id=?", (split_id,))
+            conn.commit()
+        return jsonify({'tx_id': keep['id'], 'amount': total, 'dropped': len(drop)})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
