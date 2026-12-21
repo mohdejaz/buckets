@@ -5,6 +5,19 @@ import string
 from contextlib import contextmanager
 from werkzeug.security import generate_password_hash
 
+# Werkzeug 3 hashes with scrypt by default, which needs hashlib.scrypt. That is
+# absent from interpreters linked against LibreSSL instead of OpenSSL 1.1+ —
+# notably Apple's Command Line Tools Python 3.9 — so generate_password_hash()
+# raises AttributeError there. pbkdf2 is in the standard library on every build,
+# so pin it and keep the README's "Python 3.9+" promise honest.
+PASSWORD_HASH_METHOD = 'pbkdf2'
+
+
+def hash_password(password):
+    """Hash a password with a method available on every supported interpreter."""
+    return generate_password_hash(password, method=PASSWORD_HASH_METHOD)
+
+
 # Where the SQLite file lives. Defaults to the project directory, which is right
 # for local dev. On a host with ephemeral container storage (Fly, Render, …) point
 # BUCKETS_DB_PATH at a mounted volume, or every deploy wipes the database.
@@ -449,7 +462,7 @@ def init_db(seed=True):
         try:
             cur.execute(
                 "INSERT INTO users (name, email, passwd, must_change_password) VALUES (?,?,?,1)",
-                (DEFAULT_USER_NAME, DEFAULT_USER_EMAIL, generate_password_hash(passwd)),
+                (DEFAULT_USER_NAME, DEFAULT_USER_EMAIL, hash_password(passwd)),
             )
             conn.commit()
         except sqlite3.IntegrityError:

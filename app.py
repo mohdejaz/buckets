@@ -9,10 +9,10 @@ from functools import wraps
 from flask import (Flask, abort, jsonify, redirect, render_template,
                    request, make_response, send_from_directory, session,
                    url_for)
-from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.security import check_password_hash
 
 import ai
-from database import db_conn, init_db
+from database import db_conn, hash_password, init_db
 
 app = Flask(__name__)
 
@@ -221,7 +221,7 @@ def change_password():
                 return jsonify({'error': 'Current password is incorrect.'}), 400
             conn.execute(
                 "UPDATE users SET passwd=?, must_change_password=0 WHERE id=?",
-                (generate_password_hash(new_pwd), current_user_id()),
+                (hash_password(new_pwd), current_user_id()),
             )
             conn.commit()
         session['must_change_password'] = False

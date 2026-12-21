@@ -20,9 +20,7 @@ import argparse
 import sqlite3
 import sys
 
-from werkzeug.security import generate_password_hash
-
-from database import db_conn, gen_temp_password, init_db
+from database import db_conn, gen_temp_password, hash_password, init_db
 
 
 def _find_user(conn, email):
@@ -86,7 +84,7 @@ def cmd_add(args):
         conn.execute(
             "INSERT INTO users (name, email, passwd, must_change_password) "
             "VALUES (?,?,?,1)",
-            (name, email, generate_password_hash(temp)),
+            (name, email, hash_password(temp)),
         )
         conn.commit()
 
@@ -125,7 +123,7 @@ def cmd_reset_password(args):
             return 1
         conn.execute(
             "UPDATE users SET passwd=?, must_change_password=1 WHERE id=?",
-            (generate_password_hash(temp), user['id']),
+            (hash_password(temp), user['id']),
         )
         conn.commit()
 
